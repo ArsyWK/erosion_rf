@@ -8,13 +8,15 @@ import pandas as pd
 import shap
 import verde as vd
 from scipy.stats import pearsonr, spearmanr
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestRegressor
 
-from SigProject import (
+from SigProject_RUSLE import (
     BLOCK_SPACING,
     BUFFER_RADIUS,
     OUTER_SPLITS,
     RANDOM_STATE,
+    TARGET_BAND,
+    TARGET_TRANSFORM,
     apply_buffer,
     balance_indices,
 )
@@ -27,29 +29,37 @@ OUT_DIR = WORKDIR / "shap_outputs"
 OUT_DIR.mkdir(exist_ok=True)
 CACHE_PKL = OUT_DIR / "shap_folds_cache.pkl"
 HTML_OUT = OUT_DIR / "feature_effect_explorer.html"
+PAYLOAD_JSON = OUT_DIR / "feature_effect_payload.json"
 
-TARGET_NAME = "high-erosion class (multi-year BSI / NDVI anomaly)"
+TARGET_NAME = f"{TARGET_BAND} ({TARGET_TRANSFORM or 'raw'} scale)"
+UNITS = f"{TARGET_TRANSFORM or 'raw'} {TARGET_BAND}"
+IMP_COL = "Mean |SHAP| (target units)"
+
 N_EXPLAIN_PER_FOLD = 800
-STRATIFY_EXPLAIN = True     # 50/50 positives/negatives False = natural random sample
-TRAIN_CAP = 200_000         # max balanced training pixels per fold model
-N_BOOTSTRAPS = 1000         # block-bootstrap resamples
+STRATIFY_EXPLAIN = False
+TRAIN_CAP = 200_000
+N_BOOTSTRAPS = 1000
 TOP_N_DEPENDENCE = 3
-PDP_GRID = 25               # points per partial-dependence curve
-PDP_ROWS = 400              # explained pixels used to average each PDP point
-SCATTER_POINTS = 800        # SHAP points shown in the HTML explorer
-DIRECTION_RHO = 0.2         # |Spearman| below this = "mixed / non-monotonic"
-FORCE_RECOMPUTE = False     # True = ignore the cache
+PDP_GRID = 25
+PDP_ROWS = 400
+SCATTER_POINTS = 800
+DIRECTION_RHO = 0.2
+FORCE_RECOMPUTE = False
 
 LABELS = {
     "elevation": "Elevation (m)",
-    "slope": "Slope (deg)",
     "aspect_sin": "Aspect: east-west (sin)",
     "aspect_cos": "Aspect: north-south (cos)",
-    "twi": "Topographic wetness (TWI)",
-    "spi": "Stream power (SPI)",
-    "rainfall": "Mean annual rainfall (mm)",
     "plan_curvature": "Plan curvature",
     "profile_curvature": "Profile curvature",
+    "soil_moisture": "Soil moisture (m3/m3)",
+    "temperature": "Temperature (deg C)",
+    "et": "Evapotranspiration (mm/yr)",
+    "diag_slope":"slope",
+    "diag_r":"Rfactor",
+    "diagK": "Kfactor",
+    "diagLS": "LS",
+    "diagC": "CFactor"
 }
 # endregion
 
@@ -62,23 +72,48 @@ assert X.shape[1] == len(feature_names), "X columns and feature names disagree"
 params = json.loads(BEST_PARAMS_JSON.read_text())
 nice = [LABELS.get(n, n) for n in feature_names]
 F = len(feature_names)
+if any("__" in k for k in params):
+    raise ValueError("best_params.json holds MLP-style parameters; re-run the main pipeline with "
+                     "MODEL_TYPE = 'rf' in SigProject_2 to get Random Forest parameters")
+print("Model: Random Forest (RandomForestRegressor + TreeExplainer)")
 print("Features:", feature_names)
-print("RF params:", params)
+print("Params:", params)
 # endregion
 
 
 # region SHAP + PDP per fold
+def make_explainer(model):
+    """Exact, fast TreeExplainer for the Random Forest."""
+    return shap.TreeExplainer(model)
+
+
 def shap_class1(explainer, xs):
+    """Kept under its old name for compatibility; for regression it simply returns
+    (values, base values) on the model's target scale."""
     try:
         sv = explainer(xs)
     except Exception as e:
         print(f"  additivity check failed ({e})")
         sv = explainer(xs, check_additivity=False)
     vals, base = np.asarray(sv.values), np.asarray(sv.base_values)
-    if vals.ndim == 3:                                      # (rows, features, classes)
-        vals = vals[:, :, 1]
-        base = base[:, 1] if base.ndim == 2 else base
+    if vals.ndim == 3:                                      # rows, features, outputs
+        vals = vals[:, :, 0]
+        base = base[:, 0] if base.ndim == 2 else base
     return vals, np.broadcast_to(base, (len(vals),)).astype(float)
+
+
+def pick_explain_rows(te, rng):
+    n_take = min(N_EXPLAIN_PER_FOLD, len(te))
+    if not STRATIFY_EXPLAIN:
+        return rng.choice(te, size=n_take, replace=False)
+    edges = np.quantile(y[te], [0.25, 0.5, 0.75])
+    q = np.digitize(y[te], edges)
+    per = n_take // 4
+    sel = []
+    for b in range(4):
+        members = te[q == b]
+        sel.append(rng.choice(members, size=min(len(members), per), replace=False))
+    return np.concatenate(sel)
 
 
 def explain_folds():
@@ -97,31 +132,25 @@ def explain_folds():
 
     for k, (tv0, te) in enumerate(folds):
         tv, _ = apply_buffer(tv0, te, coords, BUFFER_RADIUS)
-        if len(np.unique(y[te])) < 2 or len(np.unique(y[tv])) < 2:
-            print("  skipped: a single class in test or train")
+        if len(te) < 2 or len(tv) < 2 or np.std(y[te]) == 0 or np.std(y[tv]) == 0:
+            print("  skipped: fold too small or constant target")
             continue
 
         rng = np.random.default_rng(RANDOM_STATE + k)
         bal = balance_indices(tv, y, rng)
         if TRAIN_CAP and len(bal) > TRAIN_CAP:
             bal = rng.choice(bal, size=TRAIN_CAP, replace=False)
-        model = RandomForestClassifier(**params, random_state=RANDOM_STATE, n_jobs=-1)
+        model = RandomForestRegressor(**params, random_state=RANDOM_STATE, n_jobs=-1)
         model.fit(X[bal], y[bal])
 
-        if STRATIFY_EXPLAIN:
-            pos, neg = te[y[te] == 1], te[y[te] == 0]
-            n_pos = min(len(pos), N_EXPLAIN_PER_FOLD // 2)
-            n_neg = min(len(neg), N_EXPLAIN_PER_FOLD - n_pos)
-            sel = np.concatenate([rng.choice(pos, size=n_pos, replace=False),
-                                  rng.choice(neg, size=n_neg, replace=False)])
-        else:
-            sel = rng.choice(te, size=min(N_EXPLAIN_PER_FOLD, len(te)), replace=False)
+        sel = pick_explain_rows(te, rng)
         rng.shuffle(sel)
-        print(f"  train {len(bal)} px | explaining {len(sel)} test px "
-              f"({int(y[sel].sum())} positive)")
+        print(f"  fold {k + 1}: train {len(bal)} px | explaining {len(sel)} test px "
+              f"(target mean {y[sel].mean():.3f})")
 
         xs = pd.DataFrame(X[sel], columns=feature_names)
-        vals, base = shap_class1(shap.TreeExplainer(model), xs)
+        explainer = make_explainer(model)
+        vals, base = shap_class1(explainer, xs)
 
         parts["shap"].append(vals)
         parts["base"].append(base)
@@ -137,7 +166,7 @@ def explain_folds():
             for v in grids[j]:
                 xv = x_pdp.copy()
                 xv[:, j] = v
-                curve.append(float(model.predict_proba(xv)[:, 1].mean() * 100))
+                curve.append(float(model.predict(xv).mean()))
             pdp[j].append(curve)
 
     if not used:
@@ -147,9 +176,10 @@ def explain_folds():
     return res
 
 
-fingerprint = dict(n=int(len(y)), params=params, block=BLOCK_SPACING, buffer=BUFFER_RADIUS,
-                   n_explain=N_EXPLAIN_PER_FOLD, stratify=STRATIFY_EXPLAIN, cap=TRAIN_CAP,
-                   grid=PDP_GRID, pdp_rows=PDP_ROWS, features=feature_names)
+fingerprint = dict(n=int(len(y)), model="rf", transform=TARGET_TRANSFORM, params=params,
+                   block=BLOCK_SPACING, buffer=BUFFER_RADIUS, n_explain=N_EXPLAIN_PER_FOLD,
+                   stratify=STRATIFY_EXPLAIN, cap=TRAIN_CAP, grid=PDP_GRID, pdp_rows=PDP_ROWS,
+                   features=feature_names)
 res = None
 if CACHE_PKL.exists() and not FORCE_RECOMPUTE:
     with open(CACHE_PKL, "rb") as f:
@@ -169,9 +199,9 @@ n = len(vals)
 
 
 # region importance + block bootstrap + fold stability
-abs_vals = np.abs(vals)                                  # abs FIRST, then mean
+abs_vals = np.abs(vals)
 mean_abs = abs_vals.mean(axis=0)
-fold_mean = np.vstack([abs_vals[fold_ids == k].mean(axis=0) for k in K_used])    # (K, F)
+fold_mean = np.vstack([abs_vals[fold_ids == k].mean(axis=0) for k in K_used])
 fold_sd = fold_mean.std(axis=0, ddof=0)
 top3_count = ((-fold_mean).argsort(axis=1).argsort(axis=1) < 3).sum(axis=0)
 
@@ -200,9 +230,9 @@ for j in range(F):
     if abs(rho) < DIRECTION_RHO:
         direction.append("mixed / non-monotonic")
     elif rho > 0:
-        direction.append("higher value -> more erosion")
+        direction.append("higher value -> more soil loss")
     else:
-        direction.append("higher value -> less erosion")
+        direction.append("higher value -> less soil loss")
     same = 0
     for k in K_used:
         m = fold_ids == k
@@ -215,7 +245,7 @@ for j in range(F):
 
 result = pd.DataFrame({
     "Feature": nice,
-    "Mean |SHAP| (prob. points)": mean_abs,
+    IMP_COL: mean_abs,
     "CI 2.5%": ci_low,
     "CI 97.5%": ci_high,
     "SD across folds": fold_sd,
@@ -225,7 +255,7 @@ result = pd.DataFrame({
     "Spearman rho": rho_all,
     "Pearson r": pear_all,
     "Folds agree on direction": agree,
-}).sort_values("Mean |SHAP| (prob. points)", ascending=False).reset_index(drop=True)
+}).sort_values(IMP_COL, ascending=False).reset_index(drop=True)
 result.insert(0, "Rank", result.index + 1)
 
 pd.set_option("display.width", 220)
@@ -237,19 +267,19 @@ result.to_csv(OUT_DIR / "shap_importance.csv", index=False)
 
 # region plots
 #  Bar chart
-order = result.sort_values("Mean |SHAP| (prob. points)")
+order = result.sort_values(IMP_COL)
 idxs = [nice.index(f) for f in order["Feature"]]
 pos_y = np.arange(len(order))
 fig, ax = plt.subplots(figsize=(8, 5))
-err = np.vstack([order["Mean |SHAP| (prob. points)"] - order["CI 2.5%"],
-                 order["CI 97.5%"] - order["Mean |SHAP| (prob. points)"]])
-ax.barh(pos_y, order["Mean |SHAP| (prob. points)"], xerr=err, capsize=3, alpha=0.6)
+err = np.vstack([order[IMP_COL] - order["CI 2.5%"],
+                 order["CI 97.5%"] - order[IMP_COL]])
+ax.barh(pos_y, order[IMP_COL], xerr=err, capsize=3, alpha=0.6)
 for kk in range(fold_mean.shape[0]):
     ax.scatter(fold_mean[kk, idxs], pos_y, s=14, color="k", zorder=3,
                label="single fold" if kk == 0 else None)
 ax.set_yticks(pos_y)
 ax.set_yticklabels(order["Feature"])
-ax.set_xlabel("Mean |SHAP| (average change in probability of the high class)")
+ax.set_xlabel(f"Mean |SHAP| (average change in predicted {UNITS})")
 ax.set_title("Feature importance across spatial folds (95% block-bootstrap CI)")
 ax.legend(loc="lower right")
 fig.tight_layout()
@@ -260,23 +290,22 @@ exp = shap.Explanation(values=vals, base_values=res["base"], data=res["X"], feat
 #  Beeswarm
 plt.figure()
 shap.plots.beeswarm(exp, max_display=F, show=False)
-plt.title("How each factor pushes pixels toward the high  or low  class")
+plt.title("How each factor pushes predicted soil loss up or down")
 plt.tight_layout()
 plt.savefig(OUT_DIR / "shap_beeswarm.png", dpi=200, bbox_inches="tight")
 
-# 3)Dependence plots for the top features
+# Dependence plots for the top features
 for feat in result["Feature"].head(TOP_N_DEPENDENCE):
     plt.figure()
     shap.plots.scatter(exp[:, feat], show=False)
-    plt.title(f"Effect of {feat} on the probability of the high class")
+    plt.title(f"Effect of {feat} on predicted {UNITS}")
     plt.tight_layout()
     safe = "".join(c if c.isalnum() else "_" for c in feat)
     plt.savefig(OUT_DIR / f"shap_dependence_{safe}.png", dpi=200, bbox_inches="tight")
 # endregion
 
 
-
-
+# region explorer payload
 def build_explorer():
     info = result.set_index("Feature")
     sc_idx = np.random.default_rng(RANDOM_STATE).choice(
@@ -290,23 +319,25 @@ def build_explorer():
         feats.append({
             "name": nice[j],
             "grid": np.round(grid, 5).tolist(),
-            "pdp": np.round(np.array(res["pdp"][j]), 3).tolist(),
+            "pdp": np.round(np.array(res["pdp"][j]), 4).tolist(),
             "median": float(np.median(X[:, j])),
             "sx": np.round(res["X"][sc_idx, j], 5).tolist(),
-            "sy": np.round(vals[sc_idx, j] * 100, 3).tolist(),
-            "importance": round(float(r["Mean |SHAP| (prob. points)"]) * 100, 2),
+            "sy": np.round(vals[sc_idx, j], 4).tolist(),
+            "importance": round(float(r[IMP_COL]), 4),
             "share": round(float(r["Share of total (%)"]), 1),
-            "direction": str(r["Direction"]).replace("->", "→"),
+            "direction": str(r["Direction"]).replace("->", "\u2192"),
             "rho": round(float(r["Spearman rho"]), 2),
             "pearson": round(float(r["Pearson r"]), 2),
             "agree": str(r["Folds agree on direction"]),
             "rank": int(r["Rank"]),
         })
     feats.sort(key=lambda f: f["rank"])
-    payload = {"target": TARGET_NAME, "k": len(K_used), "features": feats}
+    payload = {"target": TARGET_NAME, "units": UNITS, "k": len(K_used), "features": feats}
+    PAYLOAD_JSON.write_text(json.dumps(payload))
+    return payload
 
 
 build_explorer()
 plt.show()
-print(f"\nSaved table and figures to {OUT_DIR.resolve()}")
+print(f"\nSaved table, figures and explorer payload to {OUT_DIR.resolve()}")
 # endregion

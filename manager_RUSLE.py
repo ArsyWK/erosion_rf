@@ -12,26 +12,31 @@ import rioxarray
 import verde as vd
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
-from sklearn.ensemble import RandomForestClassifier
+from scipy.stats import spearmanr
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import (
-    average_precision_score,
-    balanced_accuracy_score,
-    f1_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
+    mean_absolute_error,
+    mean_squared_error,
+    median_absolute_error,
+    r2_score,
 )
 
-from SigProject import (
+from SigProject_RUSLE import (
+    BALANCE_MODE,
     BAND_NAMES,
     BLOCK_SPACING,
     BUFFER_RADIUS,
+    DIAGNOSTIC_BANDS,
     GIS_RASTER,
     INNER_SPLITS,
+    MAX_TRAIN_PIXELS,
+    N_BALANCE_BINS,
     NODATA,
     OUTER_SPLITS,
     RANDOM_STATE,
     TARGET_BAND,
+    TARGET_TRANSFORM,
+    _inverse_target_transform,
     apply_buffer,
     balance_indices,
     evaluate_final_model,
@@ -48,24 +53,27 @@ SPLIT_PKL = WORKDIR / "split.pkl"
 MODEL_PATH = WORKDIR / "erosion_rf_model.joblib"
 BEST_PARAMS_JSON = WORKDIR / "best_params.json"
 METRICS_JSON = WORKDIR / "metrics.json"
-PRED_CLASS_TIF = WORKDIR / "erosion_prediction_class.tif"
-PRED_PROBA_TIF = WORKDIR / "erosion_prediction_probability.tif"
+PRED_TIF = WORKDIR / "erosion_prediction.tif"
+PRED_ORIG_TIF = WORKDIR / "erosion_prediction_original.tif" #t/ha/yr
 FINGERPRINT_JSON = WORKDIR / "fingerprint.json"
 SENS_FOLDS_CSV = WORKDIR / "buffer_sensitivity_folds.csv"
 SENS_CSV = WORKDIR / "buffer_sensitivity.csv"
 
 CACHE_FILES = [DATA_NPZ, SPLIT_PKL, MODEL_PATH, BEST_PARAMS_JSON,
-               METRICS_JSON, PRED_CLASS_TIF, PRED_PROBA_TIF,
+               METRICS_JSON, PRED_TIF, PRED_ORIG_TIF,
                SENS_FOLDS_CSV, SENS_CSV]
+
+LEGACY_FILES = [WORKDIR / "erosion_prediction_class.tif",
+                WORKDIR / "erosion_prediction_probability.tif"]
 
 FORCE_RERUN = False
 
 RUN_BUFFER_SENSITIVITY = True
 BUFFER_GRID = [0, 500, 1000, 2144, 4000, 6000, 10000]   # metres
-SENS_MAX_TRAIN = 200_000   # cap on balanced training pixels per fit
+SENS_MAX_TRAIN = 200_000
 
 
-# region cache invalidation
+# region cache
 def current_fingerprint():
     raster = pathlib.Path(GIS_RASTER)
     stat = raster.stat()
@@ -74,6 +82,12 @@ def current_fingerprint():
         "raster_size": stat.st_size,
         "raster_mtime": int(stat.st_mtime),
         "band_names": list(BAND_NAMES),
+        "target_band": TARGET_BAND,
+        "diagnostic_bands": list(DIAGNOSTIC_BANDS),
+        "target_transform": TARGET_TRANSFORM,
+        "balance_mode": BALANCE_MODE,
+        "n_balance_bins": N_BALANCE_BINS,
+        "max_train_pixels": MAX_TRAIN_PIXELS,
         "outer_splits": OUTER_SPLITS,
         "inner_splits": INNER_SPLITS,
         "block_spacing": BLOCK_SPACING,
@@ -86,9 +100,22 @@ def invalidate_stale_cache():
     old = json.loads(FINGERPRINT_JSON.read_text()) if FINGERPRINT_JSON.exists() else None
     if FORCE_RERUN or old != fp:
         print("[cache] clearing cached results")
-        for p in CACHE_FILES:
+        for p in CACHE_FILES + LEGACY_FILES:
             p.unlink(missing_ok=True)
         FINGERPRINT_JSON.write_text(json.dumps(fp, indent=2))
+# endregion
+
+
+# region metrics
+def _metrics_dict(y_true, y_pred):
+    return {
+        "r2": float(r2_score(y_true, y_pred)),
+        "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        "mae": float(mean_absolute_error(y_true, y_pred)),
+        "median_ae": float(median_absolute_error(y_true, y_pred)),
+        "bias": float(np.mean(y_pred - y_true)),
+        "spearman": float(spearmanr(y_true, y_pred)[0]),
+    }
 # endregion
 
 
@@ -174,32 +201,35 @@ def node_buffer_sensitivity(state: PipelineState) -> PipelineState:
 
     rows = []
     for k, (tv0, te) in enumerate(folds):
-        if len(np.unique(y[te])) < 2:
-            print(f"  fold {k + 1}: single-class test set")
+        if len(te) < 2 or np.std(y[te]) == 0:
+            print(f"  fold {k + 1}: test set too small or constant target")
             continue
         for buf in BUFFER_GRID:
             tv, _ = apply_buffer(tv0, te, coords, buf)
-            if len(np.unique(y[tv])) < 2:
-                print(f"  fold {k + 1}, buffer {buf}")
+            if len(tv) < 2 or np.std(y[tv]) == 0:
+                print(f"  fold {k + 1}, buffer {buf}: training set too small or constant target")
                 continue
             rng = np.random.default_rng(RANDOM_STATE + k)
             bal = balance_indices(tv, y, rng)
             if SENS_MAX_TRAIN and len(bal) > SENS_MAX_TRAIN:
                 bal = rng.choice(bal, size=SENS_MAX_TRAIN, replace=False)
-            model = RandomForestClassifier(**params, random_state=RANDOM_STATE, n_jobs=-1)
+            model = RandomForestRegressor(**params, random_state=RANDOM_STATE, n_jobs=-1)
             model.fit(X[bal], y[bal])
-            proba = model.predict_proba(X[te])[:, 1]
+            pred = model.predict(X[te])
+            m = _metrics_dict(y[te], pred)
             rows.append({
                 "fold": k + 1,
                 "buffer_m": buf,
-                "n_train_before_balance": int(len(tv)),
+                "n_train_before_sampling": int(len(tv)),
                 "n_train": int(len(bal)),
                 "n_test": int(len(te)),
-                "roc_auc": float(roc_auc_score(y[te], proba)),
-                "pr_auc": float(average_precision_score(y[te], proba)),
+                "r2": m["r2"],
+                "rmse": m["rmse"],
+                "mae": m["mae"],
+                "spearman": m["spearman"],
             })
             print(f"  fold {k + 1}, buffer {buf:>6} m: train {len(tv):>9} | "
-                  f"AUC {rows[-1]['roc_auc']:.3f} | PR-AUC {rows[-1]['pr_auc']:.3f}")
+                  f"R2 {m['r2']:.3f} | RMSE {m['rmse']:.3f} | rho {m['spearman']:.3f}")
 
     if not rows:
         raise RuntimeError("Buffer sensitivity produced no results")
@@ -208,10 +238,12 @@ def node_buffer_sensitivity(state: PipelineState) -> PipelineState:
     per_fold.to_csv(SENS_FOLDS_CSV, index=False)
     summary = per_fold.groupby("buffer_m").agg(
         n_folds=("fold", "nunique"),
-        mean_train_pixels=("n_train_before_balance", "mean"),
-        auc_mean=("roc_auc", "mean"),
-        auc_sd=("roc_auc", lambda s: s.std(ddof=0)),
-        pr_auc_mean=("pr_auc", "mean"),
+        mean_train_pixels=("n_train_before_sampling", "mean"),
+        r2_mean=("r2", "mean"),
+        r2_sd=("r2", lambda s: s.std(ddof=0)),
+        rmse_mean=("rmse", "mean"),
+        mae_mean=("mae", "mean"),
+        spearman_mean=("spearman", "mean"),
     ).reset_index()
     print(summary.round(4).to_string(index=False))
     summary.to_csv(SENS_CSV, index=False)
@@ -233,23 +265,27 @@ def node_evaluate(state: PipelineState) -> PipelineState:
     evaluate_final_model(best_model, X_test, y_test, predictor_cols)
 
     pred = best_model.predict(X_test)
-    proba = best_model.predict_proba(X_test)[:, 1]
+    k = max(1, int(0.10 * len(y_test)))
+    top_overlap = len(np.intersect1d(np.argsort(y_test)[-k:], np.argsort(pred)[-k:])) / k
+
     metrics = {
         "n_test": int(len(y_test)),
-        "test_positive_fraction": float((y_test == 1).mean()),
-        "balanced_accuracy": float(balanced_accuracy_score(y_test, pred)),
-        "precision": float(precision_score(y_test, pred)),
-        "recall": float(recall_score(y_test, pred)),
-        "f1": float(f1_score(y_test, pred)),
-        "roc_auc": float(roc_auc_score(y_test, proba)),
-        "pr_auc": float(average_precision_score(y_test, proba)),
+        "target_transform": TARGET_TRANSFORM,
+        "test_target_mean": float(np.mean(y_test)),
+        "test_target_std": float(np.std(y_test)),
+        "target_scale": _metrics_dict(y_test, pred),
+        "top10_overlap": float(top_overlap),
     }
+    if TARGET_TRANSFORM is not None:
+        metrics["original_scale"] = _metrics_dict(
+            _inverse_target_transform(y_test), _inverse_target_transform(pred)
+        )
     METRICS_JSON.write_text(json.dumps(metrics, indent=2))
     return {"status": "evaluated"}
 
 
 def node_predict_raster(state: PipelineState) -> PipelineState:
-    if PRED_CLASS_TIF.exists() and PRED_PROBA_TIF.exists():
+    if PRED_TIF.exists() and PRED_ORIG_TIF.exists():
         print("[predict_raster] cache hit")
         return {"status": "done"}
 
@@ -264,21 +300,23 @@ def node_predict_raster(state: PipelineState) -> PipelineState:
     df_all = pd.DataFrame(X_all, columns=BAND_NAMES)
     X_all_predictors = df_all[predictor_cols].values
 
-    pred_class_flat = np.full(X_all.shape[0], 255, dtype=np.uint8)      # 255 = nodata
-    pred_proba_flat = np.full(X_all.shape[0], -1.0, dtype=np.float32)   # -1 = nodata
-    pred_class_flat[valid_mask] = best_model.predict(X_all_predictors[valid_mask]).astype(np.uint8)
-    pred_proba_flat[valid_mask] = best_model.predict_proba(X_all_predictors[valid_mask])[:, 1].astype(np.float32)
+    pred_flat = np.full(X_all.shape[0], NODATA, dtype=np.float32)
+    pred_orig_flat = np.full(X_all.shape[0], NODATA, dtype=np.float32)
+    pred_t = best_model.predict(X_all_predictors[valid_mask])
+    pred_flat[valid_mask] = pred_t.astype(np.float32)
+
+    pred_orig_flat[valid_mask] = _inverse_target_transform(pred_t).astype(np.float32)
 
     height, width = raster.shape[1], raster.shape[2]
     out_meta = dict(driver="GTiff", height=height, width=width, count=1,
                     crs=raster.rio.crs, transform=raster.rio.transform(), compress="LZW")
 
-    with rasterio.open(PRED_CLASS_TIF, "w", dtype="uint8", nodata=255, **out_meta) as dst:
-        dst.write(pred_class_flat.reshape(height, width), 1)
-    with rasterio.open(PRED_PROBA_TIF, "w", dtype="float32", nodata=-1.0, **out_meta) as dst:
-        dst.write(pred_proba_flat.reshape(height, width), 1)
+    with rasterio.open(PRED_TIF, "w", dtype="float32", nodata=NODATA, **out_meta) as dst:
+        dst.write(pred_flat.reshape(height, width), 1)
+    with rasterio.open(PRED_ORIG_TIF, "w", dtype="float32", nodata=NODATA, **out_meta) as dst:
+        dst.write(pred_orig_flat.reshape(height, width), 1)
 
-    print(f"[predict_raster] saved -> {PRED_CLASS_TIF}, {PRED_PROBA_TIF}")
+    print(f"[predict_raster] saved -> {PRED_TIF}, {PRED_ORIG_TIF}")
     return {"status": "done"}
 
 
@@ -309,7 +347,7 @@ if __name__ == "__main__":
     checkpointer = SqliteSaver(conn)
     app = build_graph(checkpointer)
 
-    THREAD_ID = "erosion_rf_run_1"
+    THREAD_ID = "erosion_rf_regression_run_1"
     config = {"configurable": {"thread_id": THREAD_ID}}
 
     final_state = app.invoke({"status": "start"}, config=config)

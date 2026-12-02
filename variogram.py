@@ -8,21 +8,26 @@ import skgstat as skg
 from rasterio.transform import xy
 
 # region config
-GIS_RASTER = pathlib.Path(r"YOUR_TIF_FILE")
+GIS_RASTER = pathlib.Path(r"C:\Users\freya\Downloads\GIS\tapa\Erosion\tapanuli_tengah_rusle_30m_FINAL.tif")
 
-BAND_NAMES = ["elevation", "slope", "aspect_sin", "aspect_cos", "twi", "spi",
-              "rainfall", "plan_curvature", "profile_curvature", "erosion_class"]
-TARGET_BAND = "erosion_class"
-PREDICTOR_BANDS = [b for b in BAND_NAMES if b != TARGET_BAND]
+BAND_NAMES = ['elevation', 'aspect_sin', 'aspect_cos',
+                   'plan_curvature', 'profile_curvature',
+                   'soil_moisture', 'temperature', 'et',
+              'soil_loss','diag_slope', 'diag_R', 'diag_K', 'diag_LS', 'diag_C']
+TARGET_BAND = "soil_loss"
+DIAGNOSTIC_BANDS = [b for b in BAND_NAMES if b.startswith("diag_")]
+PREDICTOR_BANDS = [b for b in BAND_NAMES if b != TARGET_BAND and b not in DIAGNOSTIC_BANDS]
+USED_BANDS = PREDICTOR_BANDS + [TARGET_BAND]
+INCLUDE_PREDICTORS = True
 NODATA = -9999
 
 SAMPLE_SIZE = 4000
-N_REPEATS = 3 # repeat with random state to ensure single random noise doesnt ruin ranges estimate
+N_REPEATS = 3
 MODEL = "spherical"
 N_LAGS = 20
-MAXLAGS = [3000, 6000, 12000, 24000] # max step of observed array pos
+MAXLAGS = [3000, 6000, 12000, 24000]
 DETREND = True
-HIT_BOUND_FRACTION = 0.9 # if hit bound uncorrelated outside observed point
+HIT_BOUND_FRACTION = 0.9
 RANDOM_STATE = 42
 # endregion
 
@@ -38,18 +43,15 @@ def load_bands(raster_path, band_names):
     flat = raster.values.reshape(n_bands, -1).T
     df = pd.DataFrame(flat, columns=band_names)
 
-
-    valid = (df != NODATA).all(axis=1) & np.isfinite(df).all(axis=1)
+    valid = (df[USED_BANDS] != NODATA).all(axis=1) & np.isfinite(df[USED_BANDS]).all(axis=1)
     valid = valid.values
 
     row_idx, col_idx = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
     easting, northing = xy(transform, row_idx.flatten(), col_idx.flatten())
     coords_all = np.column_stack([easting, northing])
 
-    return df[valid].reset_index(drop=True), coords_all[valid]
+    return df.loc[valid, USED_BANDS].reset_index(drop=True), coords_all[valid]
 
-# tips -- removing macroregional can give variance X
-# short explanation -- macroregional trends means observing point A to B not A and B the middle get caught
 def remove_linear_trend(values, coords):
     """ using ols to remove macroregional trends from tampering the local spatial autocorrelation """
     A = np.column_stack([np.ones(len(coords)), coords[:, 0], coords[:, 1]])
@@ -103,8 +105,9 @@ def main():
     extent_y = coords[:, 1].max() - coords[:, 1].min()
     print(f"{len(df)} valid pixels | extent {extent_x/1000:.0f} x {extent_y/1000:.0f} km\n")
 
+    bands_to_run = (PREDICTOR_BANDS if INCLUDE_PREDICTORS else []) + [TARGET_BAND]
     results = {}
-    for band in PREDICTOR_BANDS + [TARGET_BAND]:
+    for band in bands_to_run:
         values = df[band].values.astype(float)
         if np.std(values) == 0:
             print(f"{band}: constant, skipped")
