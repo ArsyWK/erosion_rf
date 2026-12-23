@@ -27,25 +27,27 @@ ComoRAG/
 ```
 
 ---
-
-## Installation & Environment 🛠️
-1. **Python version**: Python 3.10 or above recommended
-```bash
-pip install -r requirements.txt
-```
----
-
 ## Data Preparation & Format 📄
 - 📚 **Region Of Interest tif file**: tif file containing bands, for predictor data `bands1`, `bands2`, `etc`
 
 ## Quick Start ⚡
 
 ### 1. export_RUSLE.py
+8 main bands were exported with bilinear resampling and standarization of spatial resampling into 30m the rest of the bands are used only for diagnostic purposes. 
+
+### 2. CloudTest.py
+filtering image with exception of if ROI is sits on equator or the area is Cloudy.
+
+### 3. variogram.py
+variogram used to compute each data point on all bands to calculate spatial autocorrelation, if ROI have radical transition from coastal into mountain in short range then using macroregional trend removal is the option. the resulted range are being used as the buffer radius and buffer diameter
+
+### 4. manager_RUSLE.py
+running the main script SigProject_RUSLE.py with flow control using langgraph and also checkpoint with caching pickle,json and numpy
 
 ## Known Issues & TODO 📝
 
 ### 🔧 Current Issues
-- [ ] **Remote Embedding Model Tokenizer Issue**: When using remote vLLM-deployed embedding models, fails due to missing local model files. Need to support local tokenizer for remote embedding models.
+- [ ] **Partial data leakage**: predictor for erosion mapping are derived from information that RUSLE used
 
 ### 🚀 Planned Features
-- [ ] Support for more embedding model providers (Azure OpenAI, etc.)
+- [ ] Support for other country visibility on website and preview of other country
